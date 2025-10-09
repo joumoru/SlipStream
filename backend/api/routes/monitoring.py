@@ -1,121 +1,123 @@
 """
-Daily monitoring endpoints
+Monitoring routes
 """
 
 from flask import Blueprint, jsonify, request
+from auth.middleware import require_auth
 from data.supabase_client import get_supabase_client
+from monitoring.watchlist_monitor import WatchlistMonitor
+from datetime import date
 
 bp = Blueprint('monitoring', __name__, url_prefix='/api/monitoring')
 
-@bp.route('/latest', methods=['GET'])
-def get_latest_checks():
-    """Get latest daily checks for all user's open positions"""
-    try:
-        user_id = request.headers.get('X-User-ID')
-        
-        if not user_id:
-            return jsonify({
-                'success': False,
-                'error': 'User ID required'
-            }), 401
-        
-        supabase = get_supabase_client()
-        
-        # Get open positions
-        positions = supabase.get_user_positions(user_id, status='open')
-        
-        # Get latest check for each
-        results = []
-        for position in positions:
-            latest_check = supabase.get_latest_daily_check(position['id'])
-            results.append({
-                'position': position,
-                'latest_check': latest_check
-            })
-        
-        return jsonify({
-            'success': True,
-            'data': results
-        }), 200
+
+@bp.route('/check-breakouts', methods=['POST'])
+@require_auth
+def check_breakouts():
+    """
+    Manually check watchlist for breakouts
     
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        }), 500
-
-
-@bp.route('/history/<position_id>', methods=['GET'])
-def get_check_history(position_id):
-    """Get daily check history for a position"""
+    This runs the daily monitoring check on-demand
+    """
     try:
-        user_id = request.headers.get('X-User-ID')
+        user_id = request.user_id
         
-        if not user_id:
-            return jsonify({
-                'success': False,
-                'error': 'User ID required'
-            }), 401
-        
-        limit = request.args.get('limit', 30, type=int)
-        
+        # Get user's active recipe
         supabase = get_supabase_client()
+        active_recipe = supabase.get_active_recipe(user_id)
         
-        # Verify position ownership
-        position = supabase.get_position_by_id(position_id)
-        
-        if not position:
+        if not active_recipe:
             return jsonify({
                 'success': False,
-                'error': 'Position not found'
+                'error': 'No active recipe found'
             }), 404
         
-        if position['user_id'] != user_id:
-            return jsonify({
-                'success': False,
-                'error': 'Unauthorized'
-            }), 403
+        recipe_id = active_recipe['recipe_id']
         
-        # Get checks
-        checks = supabase.get_daily_checks(position_id, limit=limit)
+        # Run monitoring
+        monitor = WatchlistMonitor()
+        results = monitor.run_daily_monitoring(recipe_id)
         
+        # Format response
         return jsonify({
             'success': True,
-            'data': checks
-        }), 200
-    
-    except Exception as e:
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        }), 500
-
-
-@bp.route('/run', methods=['POST'])
-def run_monitoring():
-    """
-    Trigger daily monitoring (admin/cron only)
-    
-    This will check all open positions and generate HOLD/EXIT signals
-    """
-    try:
-        # TODO: Add admin authentication check
-        
-        # Import here to avoid circular dependencies
-        from monitoring.monitor import DailyMonitor
-        
-        monitor = DailyMonitor()
-        results = monitor.run_daily_monitoring()
-        
-        return jsonify({
-            'success': True,
-            'data': results,
-            'message': f'Monitoring complete. Checked {len(results)} positions.'
+            'data': {
+                'total_checked': results['total'],
+                'breakouts': [
+                    {
+                        'ticker': b['ticker'],
+                        'price': b['check_data']['close_price'],
+                        'volume_multiplier': b['check_data']['volume_multiplier'],
+                        'pivot': b['check_data']['breakout_criteria_met']['pivot']
+                    }
+                    for b in results['breakouts']
+                ],
+                'still_monitoring': [
+                    {
+                        'ticker': m['ticker'],
+                        'price': m['check_data']['close_price'],
+                        'distance_to_pivot': m['check_data']['distance_to_pivot_pct']
+                    }
+                    for m in results['monitoring']
+                ],
+                'failed': [
+                    {
+                        'ticker': f['ticker'],
+                        'reason': f['reason']
+                    }
+                    for f in results['failed']
+                ]
+            },
+            'message': f"Checked {results['total']} stocks. Found {len(results['breakouts'])} breakout(s)."
         }), 200
     
     except Exception as e:
         import traceback
         traceback.print_exc()
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+
+@bp.route('/rules', methods=['GET'])
+@require_auth
+def get_monitoring_rules():
+    """Get active monitoring rules for user"""
+    try:
+        user_id = request.user_id
+        supabase = get_supabase_client()
+        
+        # Get user's active recipe
+        active_recipe = supabase.get_active_recipe(user_id)
+        
+        if not active_recipe:
+            return jsonify({
+                'success': False,
+                'error': 'No active recipe'
+            }), 404
+        
+        recipe_id = active_recipe['recipe_id']
+        recipe = supabase.get_recipe_by_id(recipe_id)
+        
+        if not recipe:
+            return jsonify({
+                'success': False,
+                'error': 'Recipe not found'
+            }), 404
+        
+        # Extract exit rules
+        exit_rules = recipe.get('exit_rules', {})
+        
+        return jsonify({
+            'success': True,
+            'data': {
+                'recipe_name': recipe['name'],
+                'exit_rules': exit_rules
+            }
+        }), 200
+    
+    except Exception as e:
         return jsonify({
             'success': False,
             'error': str(e)

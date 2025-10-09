@@ -6,9 +6,11 @@ Orchestrates: Universe building → Pattern detection → Ranking → AI selecti
 from typing import Dict, List, Optional
 from datetime import date, datetime, timedelta
 import pandas as pd
+import time
 
 from data.polygon_client import get_polygon_client
 from data.supabase_client import get_supabase_client
+from data.stock_universe import get_top_stocks_by_market_cap, get_already_screened_tickers
 from ai.openai_client import get_openai_client
 from screening.pattern_detector import PatternDetector
 from screening.ranking import CandidateRanker
@@ -33,43 +35,65 @@ class Screener:
         self.pattern_detector = PatternDetector(self.config)
         self.ranker = CandidateRanker(self.config)
     
-    def build_universe(self) -> List[str]:
+    def build_universe(self, batch_size: int = 25) -> List[str]:
         """
-        Build universe of tickers to screen
+        Build universe of tickers to screen using intelligent batching
+        
+        PRODUCTION APPROACH (Rate-Limit Optimized):
+        - Gets top 25 stocks by market cap per run
+        - Tracks which stocks already screened this month
+        - Automatically skips already-screened stocks
+        - Orders by market cap descending (biggest/most liquid first)
+        - Respects Polygon API rate limit (5 calls/min on basic plan)
+        
+        User Experience:
+        - Run 1: Screens stocks #1-25 (AAPL, MSFT, NVDA...) → ~5 min
+        - Run 2: Screens stocks #26-50 (skips #1-25) → ~5 min
+        - Run 3: Screens stocks #51-75 → ~5 min
+        - Etc...
+        
+        Benefits:
+        - Fast: Only ~5 minutes per run
+        - Smart: Never re-screens same stocks
+        - Rate-limit friendly: Automatically paces API calls
+        - Progressive: Each run adds more stocks to watchlist
+        
+        Args:
+            batch_size: Number of stocks per batch (default 25)
         
         Returns:
-            List of ticker symbols
+            List of ticker symbols (next batch to screen)
         """
-        universe_config = self.config['universe']
+        print("\n" + "="*70)
+        print("BUILDING SCREENING UNIVERSE (Smart Batching)")
+        print("="*70)
         
-        # Get all tickers from Polygon.io
-        print("Fetching ticker universe...")
-        all_tickers = self.polygon.get_all_tickers(
-            market='stocks',
-            active=True,
-            limit=5000
+        # Get tickers already screened this week
+        current_week = date.today()
+        already_screened = get_already_screened_tickers(
+            recipe_id=self.recipe['id'],
+            current_week=current_week
         )
         
-        # Filter by market cap and volume
-        market_cap_min = universe_config.get('market_cap_min', 5_000_000_000)
-        volume_min = universe_config.get('volume_min', 2_000_000)
+        if already_screened:
+            print(f"\n📊 Already screened this week: {len(already_screened)} stocks")
+            print(f"   Will skip these and screen next {batch_size}")
+        else:
+            print(f"\n🆕 First screening run this week!")
+            print(f"   Will screen top {batch_size} stocks by market cap")
         
-        filtered_tickers = []
+        # Get next batch (automatically excludes already-screened)
+        universe = get_top_stocks_by_market_cap(
+            batch_size=batch_size,
+            exclude_tickers=already_screened
+        )
         
-        for ticker_data in all_tickers:
-            ticker = ticker_data.get('ticker')
-            market_cap = ticker_data.get('market_cap', 0)
-            
-            # Skip if market cap too low
-            if market_cap < market_cap_min:
-                continue
-            
-            # We'll check volume when we fetch OHLCV data
-            filtered_tickers.append(ticker)
+        print(f"\n✓ Universe ready: {len(universe)} stocks to screen")
+        print(f"  Market cap rank: #{len(already_screened)+1} to #{len(already_screened)+len(universe)}")
+        print(f"  Expected time: ~5-10 minutes")
+        print("="*70 + "\n")
         
-        print(f"Universe: {len(filtered_tickers)} tickers after market cap filter")
-        
-        return filtered_tickers
+        return universe
     
     def get_earnings_calendar(self, month: int, year: int) -> List[str]:
         """
@@ -130,9 +154,14 @@ class Screener:
         Returns:
             Candidate dict if pattern found, None otherwise
         """
-        # Fetch data
-        df = self.fetch_and_prepare_data(ticker)
+        # Fetch data (last 60 days for 30-day pattern detection)
+        df = self.fetch_and_prepare_data(ticker, days=60)
         if df is None:
+            print(f"  ✗ {ticker}: Failed to fetch data")
+            return None
+        
+        if len(df) < 30:
+            print(f"  ✗ {ticker}: Insufficient data ({len(df)} days)")
             return None
         
         # Check volume requirement
@@ -140,12 +169,14 @@ class Screener:
         recent_avg_volume = df.tail(20)['volume'].mean()
         
         if recent_avg_volume < volume_min:
+            print(f"  ✗ {ticker}: Low volume ({recent_avg_volume:,.0f} < {volume_min:,.0f})")
             return None
         
-        # Detect pattern
-        pattern_found, pattern_data = self.pattern_detector.detect_full_pattern(df)
+        # Detect pattern (with debugging)
+        pattern_found, pattern_data = self.pattern_detector.detect_full_pattern(df, debug=True, ticker=ticker)
         
         if not pattern_found:
+            # Already printed debug info in pattern detector
             return None
         
         # Calculate ADR
@@ -194,19 +225,48 @@ class Screener:
             print(f"Excluding {len(earnings_tickers)} tickers with earnings this month")
             universe = [t for t in universe if t not in earnings_tickers]
         
-        # Screen each ticker
+        # Screen each ticker with rate limiting
         print(f"Screening {len(universe)} tickers...")
+        print(f"⚠️  Rate limit: 5 API calls/minute (Polygon basic plan)")
+        print(f"   Expected time: ~{len(universe)//5 + 1} minutes\n")
+        
         candidates = []
+        screening_results = []  # Track all results (for history table)
+        api_call_count = 0
+        minute_start_time = time.time()
         
         for i, ticker in enumerate(universe):
-            if (i + 1) % 50 == 0:
+            # Rate limiting: Max 5 calls per minute
+            if api_call_count >= 5:
+                elapsed = time.time() - minute_start_time
+                if elapsed < 60:
+                    wait_time = 60 - elapsed
+                    print(f"  ⏳ Rate limit: waiting {wait_time:.0f}s...")
+                    time.sleep(wait_time)
+                # Reset counter
+                api_call_count = 0
+                minute_start_time = time.time()
+            
+            # Progress update
+            if (i + 1) % 5 == 0:
                 print(f"Progress: {i + 1}/{len(universe)} tickers screened, {len(candidates)} candidates found")
             
             candidate = self.screen_ticker(ticker)
+            api_call_count += 1  # Each screen_ticker makes 1 API call
+            
             if candidate:
                 candidates.append(candidate)
+                screening_results.append({'ticker': ticker, 'result': 'picked'})
+                print(f"  ✓ {ticker}: Found pattern! Added to candidates")
+            else:
+                # Track rejection (reason was already printed in screen_ticker)
+                screening_results.append({'ticker': ticker, 'result': 'rejected'})
         
         print(f"Screening complete: {len(candidates)} candidates found")
+        
+        # Save screening history (tracks ALL screened stocks)
+        self.save_screening_history(screening_results)
+        
         return candidates
     
     def select_top_3(self, candidates: List[Dict]) -> List[Dict]:
@@ -323,6 +383,58 @@ class Screener:
             
             return top_3
     
+    def save_screening_history(self, screening_results: List[Dict]) -> None:
+        """
+        Save screening history for all checked stocks (picked + rejected)
+        This prevents re-screening the same stocks in subsequent runs
+        
+        Auto-cleanup: Old weeks are deleted automatically (keeps current week only)
+        Perfect for swing trading - fresh start each week!
+        
+        Args:
+            screening_results: List of {'ticker': str, 'result': 'picked'|'rejected'}
+        """
+        if not screening_results:
+            return
+        
+        # Get Monday of current week (ISO week starts Monday)
+        today = date.today()
+        days_since_monday = today.weekday()  # Monday = 0, Sunday = 6
+        current_week_start = today - timedelta(days=days_since_monday)
+        
+        try:
+            # Step 1: Clean up old history (previous weeks)
+            # This ensures we only keep current week's data
+            self.supabase.client.table('screening_history').delete().lt(
+                'screening_week', current_week_start.isoformat()
+            ).execute()
+            
+            # Step 2: Save new screening results
+            history_records = []
+            for result in screening_results:
+                record = {
+                    'recipe_id': self.recipe['id'],
+                    'ticker': result['ticker'],
+                    'screening_week': current_week_start.isoformat(),
+                    'result': result['result']
+                }
+                history_records.append(record)
+            
+            # Bulk insert (ignore duplicates due to unique constraint)
+            self.supabase.client.table('screening_history').insert(
+                history_records
+            ).execute()
+            
+            week_range = f"{current_week_start.strftime('%b %d')} - {(current_week_start + timedelta(days=6)).strftime('%b %d')}"
+            print(f"\n✓ Saved screening history: {len(history_records)} stocks tracked (week of {week_range})")
+        except Exception as e:
+            # Table might not exist yet
+            if 'screening_history' in str(e).lower() and 'does not exist' in str(e).lower():
+                print(f"\n⚠️  Warning: screening_history table not found")
+                print(f"   Run ADD_SCREENING_HISTORY_TABLE.sql in Supabase to enable progressive screening")
+            else:
+                print(f"\n⚠️  Warning: Could not save screening history: {e}")
+    
     def save_picks_to_database(self, picks: List[Dict], pick_date: date) -> List[Dict]:
         """
         Save Top 3 picks to database
@@ -334,27 +446,51 @@ class Screener:
         Returns:
             Saved picks with IDs
         """
+        import json
+        import numpy as np
+        
+        def convert_to_json_serializable(obj):
+            """Convert numpy/pandas types to native Python types for JSON serialization"""
+            from datetime import date, datetime
+            
+            if isinstance(obj, (np.integer, np.int64, np.int32)):
+                return int(obj)
+            elif isinstance(obj, (np.floating, np.float64, np.float32)):
+                return float(obj)
+            elif isinstance(obj, (np.bool_, bool)):
+                return bool(obj)
+            elif isinstance(obj, (date, datetime)):
+                return obj.isoformat()
+            elif isinstance(obj, dict):
+                return {k: convert_to_json_serializable(v) for k, v in obj.items()}
+            elif isinstance(obj, (list, tuple)):
+                return [convert_to_json_serializable(item) for item in obj]
+            else:
+                return obj
+        
         picks_data = []
         
         for pick in picks:
+            # Convert all data to JSON-serializable types
             pick_data = {
                 'recipe_id': self.recipe['id'],
                 'ticker': pick['ticker'],
                 'pick_date': pick_date.isoformat(),
-                'rank': pick['rank'],
-                'pivot_price': pick['pivot'],
-                'current_price': pick['current_price'],
-                'distance_to_pivot': pick['distance_to_pivot_pct'],
+                'rank': int(pick['rank']),
+                'pivot_price': float(pick['pivot']),
+                'current_price': float(pick['current_price']),
+                'distance_to_pivot': float(pick['distance_to_pivot_pct']),
                 'rationale': pick['rationale'],
                 'risk_notes': pick['risks'],
-                'metrics': {
+                'metrics': convert_to_json_serializable({
                     'pattern_data': pick['pattern_data'],
                     'scores': pick['scores'],
                     'adr_pct': pick['adr_pct'],
                     'market_cap': pick['market_cap'],
                     'avg_volume': pick['avg_volume']
-                },
-                'status': 'active'
+                }),
+                'status': 'monitoring',  # Start in monitoring status, wait for breakout
+                'status_notes': 'In consolidation - monitoring for high volume breakout'
             }
             picks_data.append(pick_data)
         

@@ -4,6 +4,7 @@ Recipe endpoints
 
 from flask import Blueprint, jsonify, request
 from data.supabase_client import get_supabase_client
+from auth.middleware import require_auth, optional_auth
 
 bp = Blueprint('recipes', __name__, url_prefix='/api/recipes')
 
@@ -52,17 +53,11 @@ def get_recipe(recipe_id):
 
 
 @bp.route('/user/active', methods=['GET'])
+@require_auth
 def get_active_recipe():
     """Get user's active recipe"""
     try:
-        # Get user_id from request (from auth middleware)
-        user_id = request.headers.get('X-User-ID')
-        
-        if not user_id:
-            return jsonify({
-                'success': False,
-                'error': 'User ID required'
-            }), 401
+        user_id = request.user_id
         
         supabase = get_supabase_client()
         active_recipe = supabase.get_active_recipe(user_id)
@@ -88,16 +83,11 @@ def get_active_recipe():
 
 
 @bp.route('/user/activate', methods=['POST'])
+@require_auth
 def activate_recipe():
     """Set user's active recipe"""
     try:
-        user_id = request.headers.get('X-User-ID')
-        
-        if not user_id:
-            return jsonify({
-                'success': False,
-                'error': 'User ID required'
-            }), 401
+        user_id = request.user_id
         
         data = request.get_json()
         recipe_id = data.get('recipe_id')

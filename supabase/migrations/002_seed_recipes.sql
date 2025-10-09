@@ -32,31 +32,32 @@ INSERT INTO recipes (
     ),
     'trend_requirements', jsonb_build_object(
       'ema10_above_ema20', true,
-      'ema10_slope_min', 0.5,
-      'ema20_slope_min', 0.3,
-      'price_above_ema20_min_pct', 2.0
+      'ema10_slope_min', 0.3,
+      'ema20_slope_min', 0.2,
+      'price_above_ema20_min_pct', 1.0
     ),
     'big_move_detection', jsonb_build_object(
       'lookback_days_min', 3,
-      'lookback_days_max', 15,
-      'min_gain_pct', 6.0,
+      'lookback_days_max', 20,
+      'adr_multiplier', 1.8,
+      'min_absolute_pct', 3.5,
       'volume_confirmation', true
     ),
     'consolidation_detection', jsonb_build_object(
-      'duration_min_days', 3,
-      'duration_max_days', 15,
+      'duration_min_days', 2,
+      'duration_max_days', 20,
       'must_stay_below_big_day_high', true,
       'must_stay_mostly_above_ema20', true,
-      'volume_dryup_required', true,
-      'volume_dryup_ratio_max', 0.85
+      'volume_dryup_required', false,
+      'volume_dryup_ratio_max', 0.90
     ),
     'pivot_calculation', jsonb_build_object(
       'method', 'consolidation_high',
       'buffer_pct', 0.0
     ),
     'volatility_fit', jsonb_build_object(
-      'adr_min_pct', 5.0,
-      'adr_max_pct', 8.0,
+      'adr_min_pct', 4.0,
+      'adr_max_pct', 10.0,
       'adr_ideal_pct', 6.5
     )
   ),

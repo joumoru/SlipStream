@@ -78,7 +78,13 @@ class PatternDetector:
     
     def detect_big_move(self, df: pd.DataFrame) -> Tuple[bool, Optional[Dict]]:
         """
-        Detect big move (≥6% day) within lookback window
+        Detect big move RELATIVE TO STOCK'S VOLATILITY within lookback window
+        
+        Smart approach: A "big move" depends on the stock's typical range
+        - AAPL (ADR ~2%): 4% move = 2x normal = BIG MOVE
+        - Volatile stock (ADR ~8%): needs 12%+ move = 1.5x normal
+        
+        Formula: big_move_threshold = max(min_absolute_pct, adr * multiplier)
         
         Returns:
             (found, big_move_data) where big_move_data includes index, date, gain_pct
@@ -87,8 +93,17 @@ class PatternDetector:
             return False, None
         
         lookback_min = self.big_move.get('lookback_days_min', 3)
-        lookback_max = self.big_move.get('lookback_days_max', 15)
-        min_gain_pct = self.big_move.get('min_gain_pct', 6.0)
+        lookback_max = self.big_move.get('lookback_days_max', 20)
+        
+        # Calculate stock's ADR (Average Daily Range)
+        adr_pct = ((df['high'] - df['low']) / df['low'] * 100).tail(20).mean()
+        
+        # Big move = 1.8x the stock's typical daily range
+        # But minimum of 3.5% to ensure it's actually significant
+        adr_multiplier = self.big_move.get('adr_multiplier', 1.8)
+        min_absolute_pct = self.big_move.get('min_absolute_pct', 3.5)
+        min_gain_pct = max(min_absolute_pct, adr_pct * adr_multiplier)
+        
         volume_confirmation = self.big_move.get('volume_confirmation', True)
         
         # Look for big move in the lookback window
@@ -106,15 +121,24 @@ class PatternDetector:
                     if pd.notna(row['volume_avg_20']) and row['volume'] < row['volume_avg_20']:
                         continue  # Skip if volume was below average
                 
+                # Calculate volume multiplier
+                volume_mult = None
+                if volume_confirmation and pd.notna(row.get('volume_avg_20')):
+                    volume_mult = row['volume'] / row['volume_avg_20']
+                
                 # Found a big move!
                 big_move_data = {
                     'index': search_window.index[i],
                     'date': row['date'] if 'date' in row else row.name,
                     'gain_pct': round(gain_pct, 2),
                     'high': float(row['high']),
+                    'low': float(row['low']),
                     'close': float(row['close']),
                     'volume': int(row['volume']),
-                    'volume_vs_avg': round(row['volume'] / row['volume_avg_20'], 2) if pd.notna(row.get('volume_avg_20')) else None
+                    'volume_multiplier': round(volume_mult, 2) if volume_mult else None,
+                    'days_ago': len(search_window) - i - 1,
+                    'adr_pct': round(adr_pct, 2),
+                    'threshold_used': round(min_gain_pct, 2)
                 }
                 
                 return True, big_move_data
@@ -127,7 +151,10 @@ class PatternDetector:
         big_move_data: Dict
     ) -> Tuple[bool, Optional[Dict]]:
         """
-        Detect consolidation after big move with volume dry-up
+        Detect ACTIVE consolidation after big move with volume dry-up
+        
+        Important: Consolidation must extend to recent days (within last 2 days)
+        to ensure we're catching stocks CURRENTLY in consolidation, not old patterns
         
         Args:
             df: Full DataFrame
@@ -196,8 +223,26 @@ class PatternDetector:
             else:
                 dryup_ratio = None
             
-            # Found a valid consolidation!
+            # CRITICAL CHECK: Is consolidation CURRENT?
+            # We want stocks that are IN consolidation NOW, not old patterns
+            # Consolidation end must be within last 2 days of available data
+            consolidation_end_position = big_move_position + cons_length
+            last_bar_position = len(df) - 1
+            days_since_consolidation_end = last_bar_position - consolidation_end_position
+            
+            if days_since_consolidation_end > 2:
+                # Consolidation ended more than 2 days ago - might have already broken out
+                # or broken down. Skip this old pattern.
+                continue
+            
+            # Also check: hasn't broken out yet (current price still near/below pivot)
+            current_price = float(df.iloc[-1]['close'])
             consolidation_high = float(consolidation_df['high'].max())
+            
+            # If price is >3% above consolidation high, likely already broke out
+            if current_price > consolidation_high * 1.03:
+                continue  # Already broken out - too late
+            
             consolidation_low = float(consolidation_df['low'].min())
             
             consolidation_data = {
@@ -209,7 +254,9 @@ class PatternDetector:
                 'range_pct': round(((consolidation_high - consolidation_low) / consolidation_low) * 100, 2),
                 'volume_dryup_ratio': round(dryup_ratio, 2) if dryup_ratio else None,
                 'days_below_ema20': int(days_below_ema20) if must_stay_above_ema20 else None,
-                'stayed_below_big_move_high': True
+                'stayed_below_big_move_high': True,
+                'days_since_end': days_since_consolidation_end,
+                'is_current': days_since_consolidation_end <= 2
             }
             
             return True, consolidation_data
@@ -246,9 +293,14 @@ class PatternDetector:
         
         return round(pivot, 2)
     
-    def detect_full_pattern(self, df: pd.DataFrame) -> Tuple[bool, Optional[Dict]]:
+    def detect_full_pattern(self, df: pd.DataFrame, debug: bool = False, ticker: str = "") -> Tuple[bool, Optional[Dict]]:
         """
         Detect complete pattern: Trend + Big Move + Consolidation
+        
+        Args:
+            df: OHLCV dataframe with EMAs
+            debug: If True, print detailed debugging info
+            ticker: Ticker symbol (for debug messages)
         
         Returns:
             (found, pattern_data) with all metrics
@@ -256,16 +308,39 @@ class PatternDetector:
         # Step 1: Check trend
         trend_ok, trend_metrics = self.check_trend(df)
         if not trend_ok:
+            if debug:
+                print(f"  ✗ {ticker}: Trend failed - 10EMA: {trend_metrics.get('ema10_above_ema20')}, "
+                      f"slope: {trend_metrics.get('ema10_slope', 0):.2f}%, "
+                      f"price above 20EMA: {trend_metrics.get('price_above_ema20_pct', 0):.2f}%")
             return False, None
         
-        # Step 2: Detect big move
+        # Step 2: Detect big move (relative to stock's ADR)
         big_move_found, big_move_data = self.detect_big_move(df)
         if not big_move_found:
+            if debug:
+                adr = ((df['high'] - df['low']) / df['low'] * 100).tail(20).mean()
+                threshold = max(3.5, adr * 1.8)
+                print(f"  ✗ {ticker}: No big move (ADR: {adr:.1f}%, need ≥{threshold:.1f}% day)")
             return False, None
         
         # Step 3: Detect consolidation after big move
         consolidation_found, consolidation_data = self.detect_consolidation(df, big_move_data)
         if not consolidation_found:
+            if debug:
+                # Get more info about why consolidation failed
+                big_move_idx = big_move_data['index']
+                days_since_move = len(df) - big_move_idx - 1
+                if days_since_move < 3:
+                    print(f"  ✗ {ticker}: Too soon after big move (only {days_since_move} days)")
+                elif days_since_move > 15:
+                    print(f"  ✗ {ticker}: Big move too old ({days_since_move} days ago)")
+                else:
+                    latest_price = float(df.iloc[-1]['close'])
+                    consol_high = float(df.iloc[big_move_idx:]['high'].max())
+                    if latest_price > consol_high * 1.03:
+                        print(f"  ✗ {ticker}: Already broke out (${latest_price:.2f} > ${consol_high:.2f})")
+                    else:
+                        print(f"  ✗ {ticker}: Consolidation criteria not met (volume/range)")
             return False, None
         
         # Step 4: Calculate pivot
@@ -274,6 +349,10 @@ class PatternDetector:
         # Step 5: Calculate current distance to pivot
         current_price = float(df.iloc[-1]['close'])
         distance_to_pivot_pct = ((pivot - current_price) / current_price) * 100
+        
+        if debug:
+            print(f"  ✓ {ticker}: Pattern found! Pivot: ${pivot:.2f}, "
+                  f"Current: ${current_price:.2f}, Distance: {distance_to_pivot_pct:.2f}%")
         
         # Compile full pattern data
         pattern_data = {

@@ -147,6 +147,80 @@ class SupabaseClient:
         response = self.client.table('picks').update(updates).eq('id', pick_id).execute()
         return response.data[0]
     
+    def get_picks_by_status(self, recipe_id: str, status: str) -> List[Dict]:
+        """Get picks by status (monitoring, breakout_ready, entered, etc.)"""
+        response = (
+            self.client.table('picks')
+            .select('*')
+            .eq('recipe_id', recipe_id)
+            .eq('status', status)
+            .order('pick_date', desc=True)
+            .order('rank', desc=False)
+            .execute()
+        )
+        return response.data
+    
+    def mark_pick_breakout_ready(
+        self,
+        pick_id: str,
+        breakout_date: date,
+        breakout_price: float,
+        breakout_volume: int,
+        volume_multiplier: float
+    ) -> Dict:
+        """Mark a pick as breakout ready"""
+        updates = {
+            'status': 'breakout_ready',
+            'breakout_date': breakout_date.isoformat(),
+            'breakout_price': breakout_price,
+            'breakout_volume': breakout_volume,
+            'breakout_volume_multiplier': volume_multiplier,
+            'last_checked_at': datetime.utcnow().isoformat(),
+            'status_notes': f'Breakout detected: Volume {volume_multiplier:.1f}x average'
+        }
+        return self.update_pick(pick_id, updates)
+    
+    def mark_pick_entered(self, pick_id: str, position_id: str) -> Dict:
+        """Mark a pick as entered (when user creates position)"""
+        updates = {
+            'status': 'entered',
+            'status_notes': f'Position opened: {position_id}'
+        }
+        return self.update_pick(pick_id, updates)
+    
+    def mark_pick_missed(self, pick_id: str, reason: str = 'Consolidation failed or opportunity missed') -> Dict:
+        """Mark a pick as missed"""
+        updates = {
+            'status': 'missed',
+            'status_notes': reason
+        }
+        return self.update_pick(pick_id, updates)
+    
+    # ==================== WATCHLIST CHECKS ====================
+    
+    def get_watchlist_checks(self, pick_id: str, limit: Optional[int] = None) -> List[Dict]:
+        """Get watchlist checks for a pick"""
+        query = (
+            self.client.table('watchlist_checks')
+            .select('*')
+            .eq('pick_id', pick_id)
+            .order('check_date', desc=True)
+        )
+        if limit:
+            query = query.limit(limit)
+        response = query.execute()
+        return response.data
+    
+    def get_latest_watchlist_check(self, pick_id: str) -> Optional[Dict]:
+        """Get latest watchlist check for a pick"""
+        checks = self.get_watchlist_checks(pick_id, limit=1)
+        return checks[0] if checks else None
+    
+    def create_watchlist_check(self, check_data: Dict) -> Dict:
+        """Create a watchlist check"""
+        response = self.client.table('watchlist_checks').insert(check_data).execute()
+        return response.data[0]
+    
     # ==================== POSITIONS ====================
     
     def get_user_positions(self, user_id: str, status: Optional[str] = None) -> List[Dict]:

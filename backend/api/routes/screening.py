@@ -6,37 +6,47 @@ from flask import Blueprint, jsonify, request
 from datetime import date, datetime
 from data.supabase_client import get_supabase_client
 from screening.screener import Screener
+from auth.middleware import require_auth
 
 bp = Blueprint('screening', __name__, url_prefix='/api/screening')
 
 @bp.route('/run', methods=['POST'])
+@require_auth
 def run_screening():
     """
-    Trigger monthly screening (admin/cron only)
+    Trigger monthly screening
     
     Request body:
     {
-        "recipe_id": "uuid",
-        "test_mode": false,
+        "test_mode": false,  // Optional: true for testing with small universe
         "test_tickers": ["AAPL", "MSFT", "NVDA"]  // Optional for testing
     }
     """
     try:
-        # TODO: Add admin authentication check
+        user_id = request.user_id
         
         data = request.get_json() or {}
-        recipe_id = data.get('recipe_id')
         test_mode = data.get('test_mode', False)
         test_tickers = data.get('test_tickers')
         
-        if not recipe_id:
+        # Get user's active recipe
+        supabase = get_supabase_client()
+        active_recipe = supabase.get_active_recipe(user_id)
+        
+        if not active_recipe:
+            # Set default recipe if none active
+            default_recipe = supabase.get_recipe_by_name('EMA Swing Breakout')
+            if default_recipe:
+                supabase.set_active_recipe(user_id, default_recipe['id'])
+                active_recipe = supabase.get_active_recipe(user_id)
+        
+        if not active_recipe:
             return jsonify({
                 'success': False,
-                'error': 'recipe_id required'
-            }), 400
+                'error': 'No active recipe found'
+            }), 404
         
-        # Get recipe
-        supabase = get_supabase_client()
+        recipe_id = active_recipe['recipe_id']
         recipe = supabase.get_recipe_by_id(recipe_id)
         
         if not recipe:
@@ -82,21 +92,23 @@ def run_screening():
 
 
 @bp.route('/latest', methods=['GET'])
+@require_auth
 def get_latest_picks():
     """Get latest Top-3 picks for user's active recipe"""
     try:
-        user_id = request.headers.get('X-User-ID')
-        
-        if not user_id:
-            return jsonify({
-                'success': False,
-                'error': 'User ID required'
-            }), 401
+        user_id = request.user_id
         
         supabase = get_supabase_client()
         
         # Get user's active recipe
         active_recipe = supabase.get_active_recipe(user_id)
+        
+        # If no active recipe, set default (EMA Swing Breakout)
+        if not active_recipe:
+            default_recipe = supabase.get_recipe_by_name('EMA Swing Breakout')
+            if default_recipe:
+                supabase.set_active_recipe(user_id, default_recipe['id'])
+                active_recipe = supabase.get_active_recipe(user_id)
         
         if not active_recipe:
             return jsonify({
@@ -106,12 +118,22 @@ def get_latest_picks():
         
         recipe_id = active_recipe['recipe_id']
         
-        # Get latest picks
-        picks = supabase.get_latest_picks(recipe_id, limit=3)
+        # Get all watchlist picks (monitoring + breakout_ready)
+        monitoring_picks = supabase.get_picks_by_status(recipe_id, status='monitoring')
+        breakout_picks = supabase.get_picks_by_status(recipe_id, status='breakout_ready')
+        
+        # Combine and sort by rank
+        all_picks = monitoring_picks + breakout_picks
+        all_picks.sort(key=lambda x: x['rank'])
         
         return jsonify({
             'success': True,
-            'data': picks,
+            'data': all_picks,
+            'summary': {
+                'total': len(all_picks),
+                'monitoring': len(monitoring_picks),
+                'breakout_ready': len(breakout_picks)
+            },
             'recipe': {
                 'id': recipe_id,
                 'name': active_recipe.get('recipes', {}).get('name', 'Unknown')
@@ -126,16 +148,11 @@ def get_latest_picks():
 
 
 @bp.route('/history', methods=['GET'])
+@require_auth
 def get_screening_history():
     """Get historical picks for user's active recipe"""
     try:
-        user_id = request.headers.get('X-User-ID')
-        
-        if not user_id:
-            return jsonify({
-                'success': False,
-                'error': 'User ID required'
-            }), 401
+        user_id = request.user_id
         
         # Get query params
         limit = request.args.get('limit', 10, type=int)

@@ -4,7 +4,7 @@
 ---
 
 ## 🎯 MISSION STATEMENT
-SlipStream is an AI-in-the-loop swing options trading system that screens growth stocks, provides human-style analysis with news/sentiment context, and sends daily text updates on whether to HOLD or SELL based on strict EMA rules.
+SlipStream is an AI-in-the-loop swing options trading system that uses receipies.we are starting with the ema swing recepe as a proof of context. 
 
 **Core Principle**: AI explains and assists; mechanical rules decide.
 
@@ -27,15 +27,30 @@ SlipStream is an AI-in-the-loop swing options trading system that screens growth
 
 ## 🎲 THE STRATEGY (User's Method)
 
-### Setup Requirements
-1. **Trend**: 10EMA > 20EMA (daily timeframe)
-2. **Big Move**: At least one +6% day within last 3-15 sessions
-3. **Consolidation**: 3-15 sessions after big move where:
-   - Price stays below big-day high (the "lid")
-   - Price mostly above 20EMA (health check)
-   - Volume dries up: median consolidation volume < median volume in prior 10 sessions
-4. **Breakout Entry**: Close > consolidation high AND volume ≥ 1.4-1.5× 20-day average
-5. **Exit Rule**: First daily close < 10EMA AND < 20EMA (sell next open)
+### EMA Swing Breakout Recipe Requirements
+
+**Core Philosophy**: Catch clean momentum moves in established uptrends. Don't try to catch the very low or very high—hold the middle.
+
+**Setup Identification**:
+1. **Clean Uptrend**: 10 EMA above 20 EMA (non-negotiable)
+2. **Pattern**: Big move up → consolidation/pullback → setup for next big move
+3. **Volume Behavior**: During consolidation, volume must be dying out (dry-up)
+4. **Volatility Profile**: Target stocks with Average Daily Range (ADR) over 6-7%
+
+**Entry Criteria**:
+- Enter on the **high volume breakout day** during consolidation
+- Volume confirmation: ≥1.4-1.5× the 20-day average
+- Stock breaks above pivot (consolidation high) on this volume spike
+
+**Exit Rule** (Mechanical, No Exceptions):
+- Exit when price pulls back below **BOTH** 10 EMA **AND** 20 EMA
+- Sell at next market open, no questions asked
+- Not trying to catch the bounce—respect the rule
+
+**Trading Approach**:
+- Swing trading mindset (hold 5-30 days typical)
+- Let winners run while trend intact
+- Accept that we miss the exact low and exact high
 
 ### Instrument
 - **30-DTE near-ATM call options** on the underlying stock
